@@ -22,6 +22,9 @@ window.PlaybackCard = (() => {
   if(!d)return 'No sink';
   if(!connected)return 'Reconnecting';
   if(!d.online)return 'Sink offline';
+  const bluetooth=d.diagnostics?.bluetooth;
+  const outputKind=d.hello?.output?.kind||d.output_type;
+  if(bluetooth?.connected===false||(outputKind==='bluetooth_a2dp'&&!d.diagnostics?.output_ready))return 'Waiting for speaker';
   if(d.player?.state==='paused')return 'Paused';
   if((!d.player?.source||d.player.source==='wfas')&&d.wfas?.enabled){
    if(d.wfas.error)return 'Connection failed';

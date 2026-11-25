@@ -209,6 +209,11 @@ class Session:
                 elif frame.kind == T.EVENT:
                     event = {**obj, 'device_id': self.device_id, 'received_at': time.time()}
                     self.events.append(event)
+                    if obj.get('event') == 'BT_CONNECTED':
+                        # Speakers may send Pause while powering off. A new
+                        # Bluetooth connection always restarts the last radio.
+                        try: self.remote_controls.put_nowait('radio-reconnect')
+                        except asyncio.QueueFull: log.warning('Reconnect control queue full for %s', self.device_id)
                     if obj.get('event') == 'REMOTE_CONTROL' and obj.get('detail') in ('play','pause','next','previous'):
                         try: self.remote_controls.put_nowait(obj['detail'])
                         except asyncio.QueueFull: log.warning('Remote control queue full for %s', self.device_id)
@@ -271,6 +276,10 @@ class Session:
 
     async def handle_remote_control(self, action):
         if self.closed or not self.prefs.get("approved", False): return
+        if action == 'radio-reconnect':
+            if self.source and self.source.kind == 'radio':
+                await self.resume()
+            return
         if self.source and self.source.kind == 'spotify' and action in ('next', 'previous'):
             await self.source.transport(action)
             return
