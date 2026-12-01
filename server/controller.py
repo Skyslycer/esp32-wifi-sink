@@ -381,7 +381,25 @@ class Session:
         factory = getattr(self.controller, 'airplay_factory', None)
         if not self.prefs.get("approved", False) or not factory or (self.airplay_task and not self.airplay_task.done()): return
         self.airplay = factory(self)
-        self.airplay_task = asyncio.create_task(self.airplay.run())
+        self.airplay_task = asyncio.create_task(self.supervise_airplay(factory))
+
+    async def supervise_airplay(self, factory):
+        delay = 1
+        while True:
+            receiver = self.airplay
+            started = time.monotonic()
+            await receiver.run()
+            if self.closed or not self.prefs.get('approved') or not self.prefs.get('airplay_enabled'):
+                return
+            if time.monotonic() - started >= 60:
+                delay = 1
+            log.warning('AirPlay receiver for %s stopped (%s); retrying in %s s',
+                        self.device_id, receiver.error or 'receiver exited', delay)
+            await asyncio.sleep(delay)
+            if self.closed or not self.prefs.get('approved') or not self.prefs.get('airplay_enabled'):
+                return
+            self.airplay = factory(self)
+            delay = min(delay * 2, 30)
 
     async def disable_airplay(self):
         if self.source and self.source.kind == 'airplay':
@@ -475,6 +493,8 @@ class Session:
                 except TimeoutError: pass
         except asyncio.CancelledError: raise
         except SourceError as exc:
+            if self.source and self.source.kind == 'airplay':
+                log.warning('AirPlay playback failed for %s: %s', self.device_id, exc)
             await self.close_sbc_encoder()
             self.last_error = {'code': 'SOURCE_FAILURE', 'message': str(exc)}
             if self.source: await self.source.close()

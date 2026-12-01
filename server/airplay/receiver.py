@@ -3,6 +3,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ import xml.etree.ElementTree as ET
 
 from audio.receiver import ReceiverPCM
 from audio.sources import SourceError
+
+log = logging.getLogger('uvicorn.error.airplay')
 
 
 class MetadataParser:
@@ -200,10 +203,12 @@ class AirPlayReceiver:
                         self.flush();self.timeline.reset(generation);self.bridge_connected=True;prepared=True
                         if kind==2:
                             self.stream_open=True;self.suspended=False;self.takeover_pending=True
+                            log.info('AirPlay sender opened a stream for %s', self.session.device_id)
                         elif self.session.source is self.source:
                             await self.session.resync_source(self.source)
                     elif prepared and generation==self.timeline.generation:
                         self.takeover_pending=False;self.stream_open=False
+                        log.info('AirPlay sender ended its stream for %s', self.session.device_id)
                         if self.session.source is self.source and self.session.desired=='playing':await self.session.stop()
                     else:raise SourceError('Stale AirPlay bridge control record')
                     continue
@@ -221,8 +226,9 @@ class AirPlayReceiver:
                 if selected and local_generation==self.generation:
                     self.queue.put_nowait((position,data));self.queued_pcm_frames+=frames
                 else:self.discarded_frames+=frames
-        except asyncio.IncompleteReadError:
-            pass
+        except asyncio.IncompleteReadError as exc:
+            if serial == self.bridge_serial and (exc.partial or self.stream_open):
+                log.warning('AirPlay timing bridge closed during a stream for %s', self.session.device_id)
         except asyncio.CancelledError:raise
         except Exception as exc:
             if self.bridge_failure and not self.bridge_failure.done():
@@ -322,19 +328,29 @@ sessioncontrol = {{ session_timeout = 60; }};
                 sock.bind(('0.0.0.0',0)); self.port = sock.getsockname()[1]
             path = self.directory/'receiver.conf'
             path.write_text(self.configuration(audio,metadata)); path.chmod(0o600)
-            log_fd = os.open(self.directory/'receiver.log',os.O_CREAT|os.O_TRUNC|os.O_WRONLY,0o600)
+            log_path = self.directory/'receiver.log'
+            if log_path.exists():
+                log_path.replace(self.directory/'receiver.previous.log')
+            log_fd = os.open(log_path,os.O_CREAT|os.O_TRUNC|os.O_WRONLY,0o600)
             try:
                 self.process = await asyncio.create_subprocess_exec(self.binary,'--configfile',str(path),
                     stdin=asyncio.subprocess.DEVNULL,stdout=asyncio.subprocess.DEVNULL,stderr=log_fd)
             finally: os.close(log_fd)
             self.tasks = [asyncio.create_task(self.send_feedback()),asyncio.create_task(self.pump_metadata()),asyncio.create_task(self.process.wait()),self.bridge_failure]
             await self.wait_ready()
+            log.info('AirPlay receiver ready for %s on RTSP port %s', self.session.device_id, self.port)
             done,_ = await asyncio.wait(self.tasks,return_when=asyncio.FIRST_COMPLETED)
             for task in done: task.result()
+            if self.process.returncode is not None:
+                raise SourceError(f'Shairport Sync exited with status {self.process.returncode}; see receiver.log')
             raise SourceError('AirPlay receiver stopped')
         except asyncio.CancelledError: raise
         except Exception as exc:
             self.error = str(exc) if isinstance(exc,SourceError) else 'AirPlay receiver failed'
+            if isinstance(exc,SourceError):
+                log.warning('AirPlay receiver failed for %s: %s', self.session.device_id, exc)
+            else:
+                log.exception('AirPlay receiver failed for %s', self.session.device_id)
         finally:
             cleanup=asyncio.create_task(self.cleanup())
             while not cleanup.done():

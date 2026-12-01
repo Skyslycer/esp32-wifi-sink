@@ -5,6 +5,7 @@ from pathlib import Path
 import asyncio
 import json
 import ipaddress
+import logging
 import os
 import sys
 
@@ -16,7 +17,7 @@ import uvicorn
 
 from controller import Controller, CommandError
 from audio.sources import PCMClip
-from registry import Registry
+from registry import DEVICE_ID, Registry
 from maintenance import process_stats
 from version import SERVER_VERSION
 from setup_network import advertised_address
@@ -24,6 +25,29 @@ from radio.favorites import Favorites
 from radio.directory import RadioBrowser
 from radio.source import RadioAudio
 from audio.sources import SourceError
+
+
+class PollingAccessFilter(logging.Filter):
+    """Keep failures and ordinary requests visible in Uvicorn's access log."""
+
+    polling_paths = frozenset({
+        '/api/health', '/api/devices', '/api/wfas/servers', '/api/setup/devices',
+    })
+
+    def filter(self, record):
+        args = record.args
+        if not isinstance(args, tuple) or len(args) != 5:
+            return True
+        _, method, target, _, status = args
+        if method != 'GET' or not isinstance(status, int) or not 200 <= status < 300:
+            return True
+        if not isinstance(target, str):
+            return True
+        path = target.partition('?')[0]
+        if path in self.polling_paths:
+            return False
+        prefix = '/api/devices/'
+        return not (path.startswith(prefix) and DEVICE_ID.fullmatch(path[len(prefix):]))
 
 
 class Preferences(BaseModel):
@@ -502,6 +526,7 @@ if __name__ == '__main__':
         if https_port is None:
             server.should_exit = True
     app = create_app(args.state_dir, args.host, args.tcp_port, args.bench_pcm, args.allow_private_streams, args.spotify_binary, args.airplay_binary, restart_callback=request_process_restart, setup_certificate=certificate, setup_https_port=https_port, setup_https_hosts=certificate_hosts(args.host) if https_port else (), advertised_ipv4=os.environ.get('SINK_ADVERTISED_IPV4'))
+    logging.getLogger('uvicorn.access').addFilter(PollingAccessFilter())
     # Both listeners share one controller, registry and TCP audio server.
     if https_port:
         asyncio.run(serve_with_https(app, args.host, args.http_port, https_port,
